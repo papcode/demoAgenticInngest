@@ -1,34 +1,80 @@
 """
-Shared Mistral LLM client.
-Provides a simple call_llm() helper used by all agents.
+agents/llm_client.py — Thin Mistral wrapper (chat + embeddings).
+
+Both the original research pipeline and the new RAG pipeline import from here,
+so there is a single place to swap the underlying model provider.
 """
 
-import os
-from mistralai.client import Mistral
+import logging
+from mistralai import Mistral
+import config
+
+logger = logging.getLogger(__name__)
 
 _client: Mistral | None = None
 
 
-def get_client() -> Mistral:
+def _get_client() -> Mistral:
     global _client
     if _client is None:
-        api_key = os.environ.get("MISTRAL_API_KEY")
-        if not api_key:
-            raise RuntimeError("MISTRAL_API_KEY environment variable not set")
-        _client = Mistral(api_key=api_key)
+        _client = Mistral(api_key=config.MISTRAL_API_KEY)
     return _client
 
 
-def call_llm(system_prompt: str, user_message: str, model: str = "mistral-small-latest") -> str:
+# ── Chat ──────────────────────────────────────────────────────────────────────
+
+def chat(system: str, user: str, *, model: str | None = None) -> str:
     """
-    Call the Mistral API and return the assistant's reply as a string.
+    Single-turn chat completion.
+
+    Args:
+        system: System prompt.
+        user:   User message.
+        model:  Override the default chat model from config.
+
+    Returns:
+        The assistant's reply as a plain string.
     """
-    client = get_client()
-    response = client.chat.complete(
+    model = model or config.MISTRAL_CHAT_MODEL
+    logger.debug("chat | model=%s | user=%s…", model, user[:80])
+
+    response = _get_client().chat.complete(
         model=model,
         messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
     )
-    return response.choices[0].message.content.strip()
+    reply = response.choices[0].message.content
+    logger.debug("chat | reply=%s…", str(reply)[:120])
+    return reply
+
+
+# ── Embeddings ────────────────────────────────────────────────────────────────
+
+def embed(texts: list[str], *, model: str | None = None) -> list[list[float]]:
+    """
+    Generate embeddings for a batch of texts.
+
+    Args:
+        texts: Non-empty list of strings to embed.
+        model: Override the default embedding model from config.
+
+    Returns:
+        List of float vectors, one per input text.
+    """
+    if not texts:
+        raise ValueError("embed() called with an empty list")
+
+    model = model or config.MISTRAL_EMBED_MODEL
+    logger.debug("embed | model=%s | n_texts=%d", model, len(texts))
+
+    response = _get_client().embeddings.create(model=model, inputs=texts)
+    vectors = [item.embedding for item in response.data]
+    logger.debug("embed | dim=%d", len(vectors[0]) if vectors else 0)
+    return vectors
+
+
+def embed_one(text: str, *, model: str | None = None) -> list[float]:
+    """Convenience wrapper — embed a single string."""
+    return embed([text], model=model)[0]

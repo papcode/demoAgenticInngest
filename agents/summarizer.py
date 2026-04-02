@@ -1,31 +1,27 @@
 """
-Agent 3 – Summarizer
----------------------
-Receives the original query plus all research findings and produces
-a clean, coherent final answer for the user.
+agents/summarizer.py — Synthesises multiple research findings into a final answer.
 """
 
 import logging
-from agents.llm_client import call_llm
+from agents.llm_client import chat
 
-logger = logging.getLogger("summarizer_agent")
+logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """You are a summarization assistant.
-You will receive a user's original question followed by several research
-findings gathered by a research agent. Synthesize the findings into a
-single, well-structured answer that directly addresses the user's question.
-Use plain language. Avoid repeating the sub-task headings."""
+SYSTEM_PROMPT = """
+You are an expert writer. Synthesise the provided research findings into a
+single, coherent, well-structured answer. Eliminate redundancy, maintain
+accuracy, and write in a clear, authoritative voice.
+""".strip()
 
 
-def run(query: str, findings: list[str]) -> str:
-    """Synthesize all research findings into a final answer."""
-    logger.info("[Summarizer] Synthesizing %d findings.", len(findings))
+def summarize(query: str, findings: list[str]) -> str:
+    logger.info("Summarizer | n_findings=%d", len(findings))
 
-    findings_block = "\n\n".join(
-        f"Finding {i + 1}:\n{text}" for i, text in enumerate(findings)
+    findings_text = "\n\n".join(
+        f"Finding {i + 1}:\n{f}" for i, f in enumerate(findings)
     )
-    user_message = f"Original question: {query}\n\n{findings_block}"
+    user_msg = f"Original question: {query}\n\nResearch findings:\n{findings_text}"
 
-    summary = call_llm(SYSTEM_PROMPT, user_message)
-    logger.info("[Summarizer] Summary ready.")
+    summary = chat(SYSTEM_PROMPT, user_msg)
+    logger.info("Summarizer | summary_len=%d", len(summary))
     return summary
