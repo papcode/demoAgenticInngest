@@ -16,7 +16,7 @@ Steps (each is a durable Inngest step — independently retried on failure):
   2. parse-pdf          → Extract text via pymupdf4llm            [Tool 2]
   3. chunk-text         → Split into overlapping chunks           [Tool 3]
   4. generate-embeddings→ Embed chunks (batched)                  [Tool 4]
-  5. write-vector-store → Upsert into ChromaDB                    [Tool 5]
+  5. write-vector-store → Upsert into pgvector (PostgreSQL)                    [Tool 5]
 
 Observability:
   All step inputs / outputs are visible in the Inngest Dev Server dashboard at
@@ -142,7 +142,7 @@ def register(client: inngest.Inngest) -> inngest.Function:
             "chunk_count": chunked["chunk_count"],
             "chunks_stored": stored["chunks_stored"],
             "embedding_dim": embedded["embedding_dim"],
-            "collection": stored["collection"],
+            #"collection": stored["collection"],
         }
 
     ingestion_pipeline_fn = ingestion_pipeline

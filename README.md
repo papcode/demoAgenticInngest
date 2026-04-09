@@ -328,3 +328,12 @@ Change `MISTRAL_CHAT_MODEL` in `.env` or update `agents/llm_client.py`.
 | **Multiple namespaces** | Already supported — pass `namespace=` to both `/ingest` and `/query` |
 | **Document deletion** | Add `store._collection.delete(where={"file_id": ...})` in a new endpoint |
 | **Streaming answers** | Replace `chat()` with a streaming Mistral call in `llm_generator.py` |
+
+
+### ADDING FOR PGVECTOR SUPPORT MUST RUN IN POWERSHELL
+docker run -d `
+  --name pgvector-test `
+  -e POSTGRES_PASSWORD=postgres `
+  -e POSTGRES_DB=ragdb `
+  -p 5433:5432 `
+  pgvector/pgvector:pg16

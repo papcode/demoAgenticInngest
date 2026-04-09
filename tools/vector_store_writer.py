@@ -1,12 +1,24 @@
 """
-tools/vector_store_writer.py — Tool 5: Vector Store Writer
+tools/vector_store_writer.py — Tool 5: Vector Store Writer (pgvector backend)
 
 Responsibility:
-    Upsert embedded chunks into a ChromaDB collection.  Each namespace maps to
-    one Chroma collection, making multi-document / multi-tenant setups trivial.
+    Upsert embedded chunks into a PostgreSQL table with the pgvector extension.
+    Each namespace is stored as a value in the ``namespace`` column, so a single
+    table serves multiple document collections / tenants.
 
     The module exposes a thin ``VectorStore`` class so the provider can be
-    swapped (e.g. Qdrant, Weaviate) with minimal changes to the rest of the code.
+    swapped with minimal changes to the rest of the code.
+
+Schema (auto-created on first use):
+    CREATE TABLE IF NOT EXISTS documents (
+        chunk_id    TEXT PRIMARY KEY,
+        namespace   TEXT NOT NULL,
+        text        TEXT NOT NULL,
+        embedding   vector(<EMBEDDING_DIM>),
+        metadata    JSONB DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS documents_embedding_idx
+        ON documents USING ivfflat (embedding vector_cosine_ops);
 
 Independently testable:
     store = VectorStore(namespace="test")
@@ -14,46 +26,93 @@ Independently testable:
     results = store.query(vector, top_k=3)
 """
 
+import json
 import logging
 
-import chromadb
-from chromadb.config import Settings
+import psycopg2
+import psycopg2.extras
+from psycopg2.extensions import register_adapter, AsIs
 
 import config
 
 logger = logging.getLogger(__name__)
 
 
-# ── Vector Store abstraction ──────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Register the pgvector list → vector adapter so psycopg2 sends the right type
+# ---------------------------------------------------------------------------
+
+def _adapt_list_to_vector(lst):
+    """Convert a Python list of floats to a pgvector-compatible literal."""
+    return AsIs(f"'{lst}'::vector")
+
+
+register_adapter(list, _adapt_list_to_vector)
+
+
+# ── Schema DDL ─────────────────────────────────────────────────────────────────
+
+_CREATE_EXTENSION = "CREATE EXTENSION IF NOT EXISTS vector;"
+
+_CREATE_TABLE = f"""
+CREATE TABLE IF NOT EXISTS documents (
+    chunk_id  TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    embedding vector({config.EMBEDDING_DIM}),
+    metadata  JSONB DEFAULT '{{}}'::jsonb
+);
+"""
+
+_CREATE_INDEX = """
+CREATE INDEX IF NOT EXISTS documents_embedding_idx
+    ON documents USING ivfflat (embedding vector_cosine_ops)
+    WITH (lists = 100);
+"""
+
+_CREATE_NS_INDEX = """
+CREATE INDEX IF NOT EXISTS documents_namespace_idx
+    ON documents (namespace);
+"""
+
+
+# ── Connection helper ──────────────────────────────────────────────────────────
+
+def _get_conn():
+    """Open a new psycopg2 connection using the DSN from config."""
+    return psycopg2.connect(config.PGVECTOR_DSN)
+
+
+def _ensure_schema(conn) -> None:
+    """Idempotently create the pgvector extension + documents table + indices."""
+    with conn.cursor() as cur:
+        cur.execute(_CREATE_EXTENSION)
+        cur.execute(_CREATE_TABLE)
+        cur.execute(_CREATE_INDEX)
+        cur.execute(_CREATE_NS_INDEX)
+    conn.commit()
+
+
+# ── Vector Store abstraction ───────────────────────────────────────────────────
 
 class VectorStore:
     """
-    Thin wrapper around a ChromaDB persistent client.
+    Thin wrapper around a PostgreSQL/pgvector connection.
 
-    One ``VectorStore`` instance = one ChromaDB collection = one namespace.
+    One ``VectorStore`` instance = one namespace inside the ``documents`` table.
     """
 
     def __init__(self, namespace: str = "default"):
         self.namespace = namespace
-        self._client = chromadb.PersistentClient(
-            path=str(config.CHROMA_PERSIST_DIR),
-            settings=Settings(anonymized_telemetry=False),
-        )
-        self._collection = self._client.get_or_create_collection(
-            name=_safe_collection_name(namespace),
-            metadata={"hnsw:space": "cosine"},
-        )
-        logger.debug(
-            "[VectorStore] Opened collection '%s' in %s",
-            self._collection.name,
-            config.CHROMA_PERSIST_DIR,
-        )
+        self._conn = _get_conn()
+        _ensure_schema(self._conn)
+        logger.debug("[VectorStore] Connected | namespace=%s", namespace)
 
     # ── Write ─────────────────────────────────────────────────────────────────
 
     def upsert(self, embedded_chunks: list[dict]) -> int:
         """
-        Insert or update chunks in the collection.
+        Insert or update chunks in the documents table.
 
         Args:
             embedded_chunks: List of dicts with at least:
@@ -66,24 +125,37 @@ class VectorStore:
             logger.warning("[VectorStore] upsert called with empty list — skipping")
             return 0
 
-        ids = [c["chunk_id"] for c in embedded_chunks]
-        texts = [c["text"] for c in embedded_chunks]
-        embeddings = [c["embedding"] for c in embedded_chunks]
-        metadatas = [c.get("metadata", {}) for c in embedded_chunks]
+        rows = [
+            (
+                c["chunk_id"],
+                self.namespace,
+                c["text"],
+                c["embedding"],
+                json.dumps(c.get("metadata", {})),
+            )
+            for c in embedded_chunks
+        ]
 
-        self._collection.upsert(
-            ids=ids,
-            documents=texts,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )
+        upsert_sql = """
+            INSERT INTO documents (chunk_id, namespace, text, embedding, metadata)
+            VALUES %s
+            ON CONFLICT (chunk_id) DO UPDATE
+                SET namespace = EXCLUDED.namespace,
+                    text      = EXCLUDED.text,
+                    embedding = EXCLUDED.embedding,
+                    metadata  = EXCLUDED.metadata;
+        """
+
+        with self._conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, upsert_sql, rows, template=None)
+        self._conn.commit()
 
         logger.info(
-            "[VectorStore] Upserted %d chunks into collection '%s'",
-            len(ids),
-            self._collection.name,
+            "[VectorStore] Upserted %d chunks | namespace=%s",
+            len(rows),
+            self.namespace,
         )
-        return len(ids)
+        return len(rows)
 
     # ── Read ──────────────────────────────────────────────────────────────────
 
@@ -94,57 +166,90 @@ class VectorStore:
         where: dict | None = None,
     ) -> list[dict]:
         """
-        Retrieve the top-k most similar chunks.
+        Retrieve the top-k most similar chunks using cosine distance.
 
         Args:
             query_vector: Embedding of the query.
             top_k:        Number of results (defaults to config.TOP_K).
-            where:        Optional Chroma metadata filter dict.
+            where:        Optional dict for metadata filtering (JSONB containment).
+                          Example: {"file_id": "abc123"}
 
         Returns:
-            List of dicts, each containing ``chunk_id``, ``text``,
-            ``distance``, and ``metadata``.
+            List of dicts: {chunk_id, text, distance, metadata}.
         """
         k = top_k or config.TOP_K
 
-        kwargs: dict = {
-            "query_embeddings": [query_vector],
-            "n_results": k,
-            "include": ["documents", "metadatas", "distances"],
-        }
         if where:
-            kwargs["where"] = where
+            sql = """
+                SELECT
+                    chunk_id,
+                    text,
+                    embedding <=> %s::vector AS distance,
+                    metadata
+                FROM documents
+                WHERE namespace = %s
+                  AND metadata @> %s::jsonb
+                ORDER BY distance
+                LIMIT %s;
+            """
+            params = [query_vector, self.namespace, json.dumps(where), k]
+        else:
+            sql = """
+                SELECT
+                    chunk_id,
+                    text,
+                    embedding <=> %s::vector AS distance,
+                    metadata
+                FROM documents
+                WHERE namespace = %s
+                ORDER BY distance
+                LIMIT %s;
+            """
+            params = [query_vector, self.namespace, k]
 
-        results = self._collection.query(**kwargs)
+        with self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
 
-        hits = []
-        for chunk_id, text, meta, dist in zip(
-            results["ids"][0],
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
-        ):
-            hits.append(
-                {
-                    "chunk_id": chunk_id,
-                    "text": text,
-                    "distance": dist,
-                    "metadata": meta,
-                }
-            )
+        hits = [
+            {
+                "chunk_id": row["chunk_id"],
+                "text":     row["text"],
+                "distance": float(row["distance"]),
+                "metadata": (
+                    row["metadata"]
+                    if isinstance(row["metadata"], dict)
+                    else json.loads(row["metadata"])
+                ),
+            }
+            for row in rows
+        ]
 
         logger.info(
-            "[VectorStore] Query returned %d hits from collection '%s'",
+            "[VectorStore] Query returned %d hits | namespace=%s",
             len(hits),
-            self._collection.name,
+            self.namespace,
         )
         return hits
 
     def count(self) -> int:
-        return self._collection.count()
+        """Return number of chunks stored for this namespace."""
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM documents WHERE namespace = %s;",
+                (self.namespace,),
+            )
+            return cur.fetchone()[0]
+
+    def close(self) -> None:
+        """Explicitly close the underlying DB connection."""
+        try:
+            self._conn.close()
+        except Exception:
+            pass
 
 
-# ── Public ingestion tool ─────────────────────────────────────────────────────
+# ── Public ingestion tool ──────────────────────────────────────────────────────
 
 def write_to_vector_store(
     embedded_chunks: list[dict],
@@ -162,10 +267,10 @@ def write_to_vector_store(
 
     Returns:
         {
-            "file_id":     str,
-            "namespace":   str,
+            "file_id":       str,
+            "namespace":     str,
             "chunks_stored": int,
-            "collection":  str,
+            "table":         str,
         }
     """
     logger.info(
@@ -176,25 +281,19 @@ def write_to_vector_store(
     )
 
     store = VectorStore(namespace=namespace)
-    n = store.upsert(embedded_chunks)
+    try:
+        n = store.upsert(embedded_chunks)
+    finally:
+        store.close()
 
     result = {
-        "file_id": file_id,
-        "namespace": namespace,
+        "file_id":       file_id,
+        "namespace":     namespace,
         "chunks_stored": n,
-        "collection": _safe_collection_name(namespace),
+        "table":         "documents",
     }
 
     logger.info(
         "[VectorStoreWriter] Done | file_id=%s | stored=%d", file_id, n
     )
     return result
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _safe_collection_name(name: str) -> str:
-    """Chroma collection names must be 3-63 chars, alphanumeric + hyphens."""
-    safe = "".join(c if c.isalnum() or c == "-" else "-" for c in name.lower())
-    safe = safe.strip("-")
-    return (safe or "default")[:63] or "default"

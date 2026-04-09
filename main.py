@@ -248,16 +248,20 @@ async def query_rag(body: QueryRequest):
 @app.get("/namespaces/{namespace}")
 async def inspect_namespace(namespace: str):
     """
-    Return basic stats for a ChromaDB collection / namespace.
+    Return basic stats for a pgvector namespace.
     Useful for verifying that a PDF was ingested successfully.
     """
     try:
         from tools.vector_store_writer import VectorStore
         store = VectorStore(namespace=namespace)
-        count = store.count()
+        try:
+            count = store.count()
+        finally:
+            store.close()
         return {
             "namespace": namespace,
             "chunk_count": count,
+            "table": "documents",
             "status": "ready" if count > 0 else "empty",
         }
     except Exception as exc:

@@ -56,7 +56,7 @@ def build_context(
             "Make sure documents have been ingested into this namespace."
         )
 
-    # Hits are already ordered by distance (closest first) from ChromaDB.
+    # Hits are already ordered by ascending cosine distance from pgvector.
     # Build context blocks until we hit the char budget.
     blocks: list[str] = []
     sources: list[dict] = []

@@ -34,7 +34,7 @@ def retrieve(
         clean_query: Preprocessed user query (output of Tool 1).
         namespace:   Vector store collection to search.
         top_k:       Number of results to retrieve (defaults to config.TOP_K).
-        where:       Optional ChromaDB metadata filter (e.g. ``{"file_id": "abc"}``).
+        where:       Optional JSONB metadata filter (e.g. ``{"file_id": "abc"}``).
 
     Returns:
         {
