@@ -32,6 +32,9 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from result_store import wait_for_result
+
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -163,17 +166,28 @@ async def ingest_pdf(
         )
     )
 
-    return {
-        "status": "accepted",
-        "message": (
-            f"PDF '{file.filename}' queued for ingestion into namespace '{namespace}'. "
-            "Watch step-by-step progress at http://localhost:8288."
-        ),
-        "event_id": events[0].id if events else None,
-        "namespace": namespace,
-        "filename": file.filename,
-        "size_bytes": len(pdf_bytes),
-    }
+    event_id = events[0].id if events else None
+
+    # return {
+    #     "status": "accepted",
+    #     "message": (
+    #         f"PDF '{file.filename}' queued for ingestion into namespace '{namespace}'. "
+    #         "Watch step-by-step progress at http://localhost:8288."
+    #     ),
+    #     "event_id": events[0].id if events else None,
+    #     "namespace": namespace,
+    #     "filename": file.filename,
+    #     "size_bytes": len(pdf_bytes),
+    # }
+
+    result = await wait_for_result(event_id, timeout=120.0)  # PDFs take longer
+    if result is None:
+        raise HTTPException(
+            status_code=504,
+            detail=f"Ingestion did not complete within 120 s. "
+                   f"Check http://localhost:8288 for run {event_id}.",
+        )
+    return result
 
 
 # ── RAG: Query ────────────────────────────────────────────────────────────────
@@ -208,16 +222,25 @@ async def query_rag(body: QueryRequest):
 
     event_id = events[0].id if events else None
 
-    return {
-        "status": "accepted",
-        "message": (
-            "Query pipeline triggered. The answer will appear in the Inngest Dev Server "
-            "at http://localhost:8288. For synchronous results, poll /query/result/{event_id}."
-        ),
-        "event_id": event_id,
-        "namespace": body.namespace,
-        "query": body.query,
-    }
+    # return {
+    #     "status": "accepted",
+    #     "message": (
+    #         "Query pipeline triggered. The answer will appear in the Inngest Dev Server "
+    #         "at http://localhost:8288. For synchronous results, poll /query/result/{event_id}."
+    #     ),
+    #     "event_id": event_id,
+    #     "namespace": body.namespace,
+    #     "query": body.query,
+    # }
+
+    result = await wait_for_result(event_id, timeout=60.0)
+    if result is None:
+        raise HTTPException(
+            status_code=504,
+            detail="Query pipeline did not complete within 60 s. "
+                   f"Check http://localhost:8288 for run {event_id}.",
+        )
+    return result
 
 
 # ── Namespace inspection ──────────────────────────────────────────────────────

@@ -23,6 +23,8 @@ Observability:
   http://localhost:8288.  Each step is individually retried on failure —
   a network timeout on the embedding API call does NOT re-parse the PDF.
 """
+from result_store import set_result
+
 
 import base64
 import logging
@@ -51,6 +53,8 @@ def register(client: inngest.Inngest) -> inngest.Function:
     )
     async def ingestion_pipeline(ctx: inngest.Context, step: inngest.Step) -> dict:
         data = ctx.event.data
+        event_id = ctx.event.id        # ← add this line
+
 
         # The FastAPI endpoint encodes the raw PDF bytes as base64 so they can
         # travel through the Inngest event payload (JSON).
@@ -120,6 +124,14 @@ def register(client: inngest.Inngest) -> inngest.Function:
             ),
         )
         logger.info("Step 5 done | stored=%d chunks", stored["chunks_stored"])
+
+        # ← NEW
+        set_result(event_id, {
+            "status": "complete",
+            "namespace": namespace,
+            "filename": file_meta["filename"],
+            "chunks_written": chunked["chunk_count"]
+        })
 
         # Final summary returned to the Inngest Dev Server
         return {

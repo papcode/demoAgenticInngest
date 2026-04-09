@@ -19,6 +19,7 @@ Steps (each is a durable Inngest step):
 The completed result is stored by Inngest and returned to the FastAPI
 endpoint via event-result polling (see main.py).
 """
+from result_store import set_result
 
 import logging
 
@@ -45,6 +46,10 @@ def register(client: inngest.Inngest) -> inngest.Function:
     )
     async def query_pipeline(ctx: inngest.Context, step: inngest.Step) -> dict:
         data = ctx.event.data
+
+        #ADDED 03/04/2026
+        event_id = ctx.event.id        # ← add this line
+
         raw_query: str = data["query"]
         namespace: str = data.get("namespace", "default")
         top_k: int | None = data.get("top_k")
@@ -99,6 +104,9 @@ def register(client: inngest.Inngest) -> inngest.Function:
         )
         logger.info("Step 5 done | sources_used=%d", final["sources_used"])
 
+        # ← NEW: publish result so FastAPI can pick it up
+        set_result(event_id, final)
+    
         return final
 
     query_pipeline_fn = query_pipeline
